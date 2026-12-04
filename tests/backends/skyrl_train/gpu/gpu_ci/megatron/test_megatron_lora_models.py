@@ -201,6 +201,17 @@ async def _sync_weights(policy, client, cfg, label: str):
         pytest.param(
             2, 1, 1, 1, None, 2, 2, "Qwen/Qwen3.5-0.8B", 5e-2, True, "disk", id="qwen3.5-0.8b-dense_tp2_merged"
         ),
+        # Granite dense (granite), full 3B checkpoints. 4.1 sets every HF scale factor; 4.2 only the
+        # attention one. vLLM's GraniteForCausalLM takes the standard q/k/v/o and MLP adapters.
+        pytest.param(
+            2, 1, 1, 1, None, 2, 2, "ibm-granite/granite-4.2-3b", 5e-2, False, "disk", id="granite-4.2-3b_tp2_adapter"
+        ),
+        pytest.param(
+            2, 1, 1, 1, None, 2, 2, "ibm-granite/granite-4.2-3b", 5e-2, True, "disk", id="granite-4.2-3b_tp2_merged"
+        ),
+        pytest.param(
+            2, 1, 1, 1, None, 2, 2, "ibm-granite/granite-4.1-3b", 5e-2, False, "disk", id="granite-4.1-3b_tp2_adapter"
+        ),
         # Tiny random Beam, same mesh as its row in test_megatron_models.py. The adapter rows serve the
         # adapter through patches/vllm/patch_beam_lora.py (vLLM 0.33's BeamForCausalLM has no LoRA):
         # q/k/v/output gate packed into qkv_gate_proj (2 KV heads at TP2), the dense MLP's gate_up_proj,

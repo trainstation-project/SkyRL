@@ -14,8 +14,12 @@
 #
 #   SKYRL_PYTHON=python bash examples/train/granite/run_dapo_granite4p2_3b.sh
 #
-# Granite base checkpoints (e.g. MODEL_NAME=ibm-granite/granite-4.1-3b-base) ship no chat template:
-# pass one with CHAT_TEMPLATE_FILE=<jinja file>.
+# Granite base checkpoints ship no chat template. To train one, make a local copy with a template and
+# point MODEL_NAME at it:
+#
+#   python examples/train/granite/add_chat_template.py --model ibm-granite/granite-4.1-3b-base \
+#       --output-dir $HOME/models/granite-4.1-3b-base-chat
+#   MODEL_NAME=$HOME/models/granite-4.1-3b-base-chat bash examples/train/granite/run_dapo_granite4p2_3b.sh
 #
 # Arguments after the script name are SkyRL overrides and win over the script's own.
 set -x
@@ -27,7 +31,6 @@ set -x
 : "${RUN_NAME:=dapo_granite4p2_3b_megatron}"
 : "${RUN_DIR:=$HOME/runs/dapo/$RUN_NAME}"
 : "${SKYRL_PYTHON:=uv run --isolated --extra megatron}"
-: "${CHAT_TEMPLATE_FILE:=}"
 
 TRAIN_FILE="$DATA_DIR/dapo-math-17k-cleaned.parquet"
 TEST_FILE="$DATA_DIR/aime-2024-cleaned.parquet"
@@ -41,11 +44,6 @@ MAX_PROMPT_LENGTH=$((1024 * 2))
 MAX_RESPONSE_LENGTH=$((1024 * 8))
 # Soft overlong punishment over the last 4k tokens of the response budget (main_dapo.py).
 OVERLONG_BUFFER_LEN=$((1024 * 4))
-
-EXTRA_ARGS=()
-if [[ -n "$CHAT_TEMPLATE_FILE" ]]; then
-  EXTRA_ARGS+=(generator.chat_template.source=file "generator.chat_template.name_or_path=$CHAT_TEMPLATE_FILE")
-fi
 
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
 
@@ -115,5 +113,4 @@ $SKYRL_PYTHON -m examples.train.algorithms.dapo.main_dapo \
   trainer.log_path="$RUN_DIR/logs" \
   trainer.ckpt_path="$RUN_DIR/ckpts" \
   trainer.export_path="$RUN_DIR/exports" \
-  "${EXTRA_ARGS[@]}" \
   "$@"

@@ -5,8 +5,8 @@ The parameters and their names are Llama's (``model.embed_tokens``, ``model.laye
 ``LlamaBridge``. Granite's four scalar factors go to ``GraniteModelProvider``.
 """
 
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.llama.llama_bridge import LlamaBridge
 from megatron.core.models.gpt.gpt_model import GPTModel
 
