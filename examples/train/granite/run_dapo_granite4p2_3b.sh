@@ -14,12 +14,12 @@
 #
 #   SKYRL_PYTHON=python bash examples/train/granite/run_dapo_granite4p2_3b.sh
 #
-# Granite base checkpoints ship no chat template. To train one, make a local copy with a template and
-# point MODEL_NAME at it:
+# Granite base checkpoints ship no chat template. To train one, make a local copy with a plain-text
+# template and point MODEL_NAME at it:
 #
 #   python examples/train/granite/add_chat_template.py --model ibm-granite/granite-4.1-3b-base \
-#       --output-dir $HOME/models/granite-4.1-3b-base-chat
-#   MODEL_NAME=$HOME/models/granite-4.1-3b-base-chat bash examples/train/granite/run_dapo_granite4p2_3b.sh
+#       --output-dir $HOME/models/granite-4.1-3b-base-plain
+#   MODEL_NAME=$HOME/models/granite-4.1-3b-base-plain bash examples/train/granite/run_dapo_granite4p2_3b.sh
 #
 # Arguments after the script name are SkyRL overrides and win over the script's own.
 set -x

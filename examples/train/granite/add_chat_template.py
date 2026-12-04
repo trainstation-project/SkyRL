@@ -5,10 +5,13 @@ vLLM render prompts through the tokenizer's template. The copy links to the down
 ``chat_template.jinja``.
 
     python examples/train/granite/add_chat_template.py \
-        --model ibm-granite/granite-4.1-3b-base --output-dir ~/models/granite-4.1-3b-base-chat
+        --model ibm-granite/granite-4.1-3b-base --output-dir ~/models/granite-4.1-3b-base-plain
 
-The default template is Granite 4.1's chat format for text messages
-(``examples/train/granite/granite4p1_chat_template.jinja``).
+The default template (``examples/train/granite/base_plain_text_template.jinja``) is plain text: the
+prompt, a blank line, then the model's continuation up to ``<|end_of_text|>``. A base checkpoint was
+never trained on Granite's chat role tokens: prompted in the instruct models' chat format,
+granite-4.1-3b-base continues with unrelated text (0 of 480 AIME samples correct, against 13 of 512
+DAPO-Math samples with the plain-text template).
 """
 
 import argparse
@@ -18,7 +21,7 @@ from pathlib import Path
 from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer
 
-DEFAULT_TEMPLATE = Path(__file__).parent / "granite4p1_chat_template.jinja"
+DEFAULT_TEMPLATE = Path(__file__).parent / "base_plain_text_template.jinja"
 
 
 def main() -> None:
