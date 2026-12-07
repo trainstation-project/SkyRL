@@ -18,6 +18,7 @@ function for the un-packed layout.
 
 from __future__ import annotations
 
+import os
 from typing import List, Optional
 
 import numpy as np
@@ -63,6 +64,60 @@ class DefaultCollator:
         total_nonpad = max(batch["loss_mask"].sum().item(), 1)
         batch["loss_mask"] = batch["loss_mask"].float() / total_nonpad
         return batch
+
+
+def _deal_bins(bins: List[List[int]], seq_lengths: List[int], dp_size: int):
+    """Assign packed bins to DP shards; returns ``(shard_bins, note)``, the note for the packing log line.
+
+    ``SKYRL_BIN_DEALING`` picks the assignment:
+
+    - ``round_robin`` (default): bin ``i`` goes to shard ``i % dp_size``.
+    - ``cost``: bins are sorted by estimated cost, and each goes to the least-loaded shard that still has fewer
+      than ``len(bins) / dp_size`` bins, so every shard keeps the same number of micro-batches.
+
+    A step waits for the slowest shard, and bins with the same token count can differ a lot in cost: the matmuls
+    grow with tokens, but causal attention grows with the square of each document's length. The cost of a bin is
+    the sum over its documents of ``s * (1 + s / SKYRL_BIN_ATTN_TOKENS)``, where ``SKYRL_BIN_ATTN_TOKENS``
+    (default 16600) is the document length at which attention takes as long as the matmuls. 16600 is that length
+    for a 3B dense model (40 layers, hidden 2560), assuming attention runs about 2x slower per FLOP than the GEMMs.
+
+    Only the shard each bin runs on changes: bin contents, the loss mask and its normalization are the same in
+    both modes. The note reports the predicted balance (mean shard cost / max shard cost) for the chosen
+    assignment and for round-robin.
+    """
+    mode = os.environ.get("SKYRL_BIN_DEALING", "round_robin")
+    attn_tokens = float(os.environ.get("SKYRL_BIN_ATTN_TOKENS", "16600"))
+    costs = [sum(seq_lengths[i] * (1.0 + seq_lengths[i] / attn_tokens) for i in b) for b in bins]
+
+    def balance(assign: List[int]) -> float:
+        loads = [0.0] * dp_size
+        for i, shard in enumerate(assign):
+            loads[shard] += costs[i]
+        return (sum(loads) / dp_size) / max(max(loads), 1e-9)
+
+    round_robin = [i % dp_size for i in range(len(bins))]
+    if mode == "round_robin":
+        assign = round_robin
+    elif mode == "cost":
+        assert len(bins) % dp_size == 0, f"{len(bins)} bins is not a multiple of dp_size {dp_size}"
+        per_shard = len(bins) // dp_size
+        loads, counts = [0.0] * dp_size, [0] * dp_size
+        assign = [0] * len(bins)
+        for i in sorted(range(len(bins)), key=lambda i: -costs[i]):
+            shard = min((s for s in range(dp_size) if counts[s] < per_shard), key=lambda s: loads[s])
+            assign[i] = shard
+            loads[shard] += costs[i]
+            counts[shard] += 1
+    else:
+        raise ValueError(f"SKYRL_BIN_DEALING must be round_robin or cost, got {mode!r}")
+    shard_bins: List[List[List[int]]] = [[] for _ in range(dp_size)]
+    for i, b in enumerate(bins):
+        shard_bins[assign[i]].append(b)
+    note = (
+        f", dealing={mode} (attn_tokens={attn_tokens:.0f}): predicted rank balance {balance(assign):.3f}, "
+        f"round-robin {balance(round_robin):.3f}"
+    )
+    return shard_bins, note
 
 
 class PackedDataCollator:
@@ -210,16 +265,13 @@ class PackedDataCollator:
         )
         bins: List[List[int]] = packer.pack(packing_lengths)
 
-        # Assign bins to DP shards via round-robin (bin_idx % shards).
-        # Concretely we want the resulting layout to be shard-major:
+        # Assign bins to DP shards (round-robin, or by estimated cost: see
+        # _deal_bins). Concretely we want the resulting layout to be shard-major:
         # shard 0's bins occupy rows [0, K/dp), shard 1's bins occupy
         # [K/dp, 2K/dp), etc. MeshDispatch.dispatch chunks the batch
         # by dp_size and sends contiguous slabs, so we lay out the rows
         # already in shard-major order.
-        shard_bins: List[List[List[int]]] = [[] for _ in range(dp_size)]
-        for bin_idx, bin_indices in enumerate(bins):
-            shard_idx = bin_idx % dp_size
-            shard_bins[shard_idx].append(bin_indices)
+        shard_bins, dealing_note = _deal_bins(bins, seq_lengths, dp_size)
         flat_bins: List[List[int]] = []
         for shard_idx in range(dp_size):
             flat_bins.extend(shard_bins[shard_idx])
@@ -264,7 +316,7 @@ class PackedDataCollator:
         logger.info(
             f"sequence packing | packed {n_samples} samples into {num_bins} bins "
             f"(~{num_bins // dp_size}/DP rank, bin_capacity={packing_capacity}"
-            f"{' aligned' if self.fp8_enabled else ''} tokens)"
+            f"{' aligned' if self.fp8_enabled else ''} tokens){dealing_note}"
         )
 
         # Fill NumPy buffers by slice, then convert once.
