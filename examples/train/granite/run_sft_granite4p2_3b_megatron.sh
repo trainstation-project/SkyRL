@@ -11,6 +11,17 @@
 #
 #   DATASET=tulu3 bash examples/train/granite/run_sft_granite4p2_3b_megatron.sh
 #
+# Very long sequences (e.g. 128K-token agent trajectories, max_tokens_per_microbatch = max_length): context
+# parallelism 2 without activation recompute, with packed bins dealt to DP ranks by estimated cost instead of
+# round-robin (SKYRL_BIN_DEALING, see skyrl/train/dataset/collators.py). Without recompute a 128K-token
+# micro-batch needs about 255 GB per GPU (MI355X); keep the default full recompute on smaller GPUs.
+#
+#   SKYRL_BIN_DEALING=cost bash examples/train/granite/run_sft_granite4p2_3b_megatron.sh <data args> \
+#     megatron_config.context_parallel_size=2 \
+#     megatron_config.transformer_config_kwargs.recompute_granularity=null \
+#     megatron_config.transformer_config_kwargs.recompute_method=null \
+#     megatron_config.transformer_config_kwargs.recompute_num_layers=null
+#
 # On AMD GPUs, run inside the SkyRL ROCm image with its own Python:
 #
 #   SKYRL_PYTHON=python bash examples/train/granite/run_sft_granite4p2_3b_megatron.sh
