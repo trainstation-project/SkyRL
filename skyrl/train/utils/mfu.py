@@ -21,6 +21,7 @@ from skyrl.backends.skyrl_train.distributed.megatron.quantization_utils import (
 # specific variant ("NVIDIA H100 PCIe") precedes its family ("NVIDIA H100"). MFU is not logged for
 # GPUs not listed here.
 PEAK_BF16_DENSE_TFLOPS = (
+    ("AMD Instinct MI355X", 2516.6),
     ("NVIDIA GB200", 2500.0),
     ("NVIDIA B200", 2250.0),
     ("NVIDIA H200 NVL", 835.0),
