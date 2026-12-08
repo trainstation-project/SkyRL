@@ -11,6 +11,11 @@
 ``SKYRL_AMD_FAST_ATTN_STASH`` (default ``1``): with activation recompute, reuse each attention output
 from the checkpoint's graph-free pass instead of recomputing it (costs memory, saves one forward).
 
+``SKYRL_AMD_FAST_ATTN_HK_LIB``: path to the compiled extension of AMD's Primus-Turbo
+(``primus_turbo/pytorch/_C*.so``). When set, documents of ~10K tokens and longer run on its HipKittens
+gfx950 kernels, which are 1.15-1.2x faster there than the Triton ones; shorter documents and shapes
+those kernels do not take stay on Triton. Only the library's registered ops are used.
+
 ``SKYRL_AMD_FAST_ATTN_PROFILE=1`` also times the ``1`` mode. Timing synchronizes the device around
 every attention call, so use it for measurement runs only.
 """
@@ -106,6 +111,9 @@ def patch_amd_fast_attention() -> bool:
             fa.STASH_PROBE = is_checkpointing
         except ImportError:
             pass
+    hk_lib = os.environ.get("SKYRL_AMD_FAST_ATTN_HK_LIB")
+    if hk_lib:
+        fa.HK_LIB = hk_lib
     _state["fa"] = fa
 
     def covered(q, k, v, dropout_p, causal, kwargs) -> bool:
@@ -192,5 +200,5 @@ def patch_amd_fast_attention() -> bool:
     backends.flash_attn_varlen_func = varlen
     backends.flash_attn_func = func
     backends._skyrl_amd_fast_attn = True
-    logger.info(f"AMD fast attention: mode={MODE}, profile={PROFILE}, stash={fa.STASH_PROBE is not None}")
+    logger.info(f"AMD fast attention: mode={MODE}, profile={PROFILE}, stash={fa.STASH_PROBE is not None}, hipkittens={bool(fa.HK_LIB)}")
     return True

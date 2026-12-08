@@ -825,6 +825,10 @@ class MegatronWorker:
 
         # AMD GPUs: SkyRL-tuned Triton flash attention (SKYRL_AMD_FAST_ATTN=1), or timing of the stock kernels.
         patch_amd_fast_attention()
+        # AMD GPUs: weight-gradient GEMMs as batched GEMMs over token chunks (SKYRL_AMD_FAST_WGRAD=1).
+        from skyrl.backends.skyrl_train.patches.te.patch_amd_fast_wgrad import patch_amd_fast_wgrad
+
+        patch_amd_fast_wgrad()
 
         # Isolate the DSA index-share holder per checkpointed forward (GLM 5 and
         # other DSA models under activation recompute on the non-packed path).
