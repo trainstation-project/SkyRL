@@ -104,6 +104,9 @@ from skyrl.backends.skyrl_train.patches.megatron.patch_vision_attention_backend 
 from skyrl.backends.skyrl_train.patches.te.patch_fa2_head_dim import (
     patch_fa2_head_dim_allowlist,
 )
+from skyrl.backends.skyrl_train.patches.te.patch_amd_fast_attention import (
+    patch_amd_fast_attention,
+)
 from skyrl.backends.skyrl_train.training_batch import (
     PACKED_BATCH_FIELD_TYPES,
     TensorList,
@@ -819,6 +822,9 @@ class MegatronWorker:
         # is open and unmerged, and the gate it removes is present in every release
         # through 2.19.0 (renamed from head_dim_qk to fa2_padded_head_dim in 2.17.0).
         patch_fa2_head_dim_allowlist()
+
+        # AMD GPUs: SkyRL-tuned Triton flash attention (SKYRL_AMD_FAST_ATTN=1), or timing of the stock kernels.
+        patch_amd_fast_attention()
 
         # Isolate the DSA index-share holder per checkpointed forward (GLM 5 and
         # other DSA models under activation recompute on the non-packed path).
@@ -1596,15 +1602,38 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
                 f"seq_len={seq_len} tokens={real_tokens}"
             )
 
-        metrics_list = self.model.forward_backward_mini_batch(
-            micro_batches=micro_buffer,
-            seq_len=seq_len,
-            micro_batch_size=micro_bsz,
-            temperature=self.cfg.algorithm.temperature,
-            loss_fn=loss_fn,
-            loss_fn_config=loss_fn_config,
-            return_per_token_outputs=return_per_token_outputs,
-        )
+        def _run_mini_batch():
+            return self.model.forward_backward_mini_batch(
+                micro_batches=micro_buffer,
+                seq_len=seq_len,
+                micro_batch_size=micro_bsz,
+                temperature=self.cfg.algorithm.temperature,
+                loss_fn=loss_fn,
+                loss_fn_config=loss_fn_config,
+                return_per_token_outputs=return_per_token_outputs,
+            )
+
+        # SKYRL_TORCH_PROFILE=<dir>: profile the second forward_backward call on DP rank 0 and write
+        # the per-op table there (measurement runs only).
+        self._fb_calls = getattr(self, "_fb_calls", 0) + 1
+        prof_dir = os.environ.get("SKYRL_TORCH_PROFILE")
+        if prof_dir and self._fb_calls == 2 and mpu.get_data_parallel_rank() == 0:
+            from torch.profiler import ProfilerActivity, profile
+
+            with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+                metrics_list = _run_mini_batch()
+                torch.cuda.synchronize()
+            os.makedirs(prof_dir, exist_ok=True)
+            averages = prof.key_averages()
+            for sort_key in ("self_device_time_total", "self_cuda_time_total", "device_time_total", "cuda_time_total"):
+                try:
+                    table = averages.table(sort_by=sort_key, row_limit=70, max_name_column_width=70)
+                except Exception:  # noqa: BLE001
+                    continue
+                with open(os.path.join(prof_dir, f"profile_rank0_{sort_key}.txt"), "w") as f:
+                    f.write(table)
+        else:
+            metrics_list = _run_mini_batch()
 
         if self.empty_cuda_cache_after_backward:
             torch.cuda.empty_cache()
