@@ -28,10 +28,15 @@ def _fwd_kernel(
     seqlen, qscale,
     stride_qs, stride_qh, stride_ks, stride_kh, stride_ls,
     GROUP: tl.constexpr, D: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    PERM=None, HEAD_MAJOR: tl.constexpr = False,
 ):
     # Later query blocks attend to more keys: launch them first so the tail of the kernel is short programs.
-    pid_m = tl.num_programs(0) - 1 - tl.program_id(0)
-    hq = tl.program_id(1)
+    if HEAD_MAJOR:  # grid (heads, blocks): see _head_perm
+        pid_m = tl.num_programs(1) - 1 - tl.program_id(1)
+        hq = tl.load(PERM + tl.program_id(0))
+    else:
+        pid_m = tl.num_programs(0) - 1 - tl.program_id(0)
+        hq = tl.program_id(1)
     hk = hq // GROUP
     start_m = pid_m * BLOCK_M
     offs_m = start_m + tl.arange(0, BLOCK_M)
@@ -125,11 +130,16 @@ def _bwd_kernel(
     stride_qs, stride_qh, stride_ks, stride_kh, stride_ls,
     GROUP: tl.constexpr, D: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
     ATOMIC_DQ: tl.constexpr, LOAD_T: tl.constexpr = False,
+    PERM=None, HEAD_MAJOR: tl.constexpr = False,
 ):
     """One query head's contribution to dK and dV of one key block (and, with ATOMIC_DQ, to dQ of
     every later query). DK and DV are per-query-head buffers [S, Hq, D]; the caller sums each group."""
-    pid_n = tl.program_id(0)
-    hq = tl.program_id(1)
+    if HEAD_MAJOR:
+        pid_n = tl.program_id(1)
+        hq = tl.load(PERM + tl.program_id(0))
+    else:
+        pid_n = tl.program_id(0)
+        hq = tl.program_id(1)
     hk = hq // GROUP
     start_n = pid_n * BLOCK_N
     offs_n = start_n + tl.arange(0, BLOCK_N)
@@ -173,10 +183,15 @@ def _bwd_dq_kernel(
     stride_qs, stride_qh, stride_ks, stride_kh, stride_ls,
     GROUP: tl.constexpr, D: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
     LOAD_T: tl.constexpr = False,
+    PERM=None, HEAD_MAJOR: tl.constexpr = False,
 ):
     """dQ for one query block (the no-atomics alternative: pairs with _bwd_kernel(ATOMIC_DQ=False))."""
-    pid_m = tl.num_programs(0) - 1 - tl.program_id(0)
-    hq = tl.program_id(1)
+    if HEAD_MAJOR:
+        pid_m = tl.num_programs(1) - 1 - tl.program_id(1)
+        hq = tl.load(PERM + tl.program_id(0))
+    else:
+        pid_m = tl.num_programs(0) - 1 - tl.program_id(0)
+        hq = tl.program_id(1)
     hk = hq // GROUP
     start_m = pid_m * BLOCK_M
     offs_m = start_m + tl.arange(0, BLOCK_M)
@@ -218,13 +233,17 @@ def _bwd_dq_kernel(
     tl.store(DQ + q_off, (dq * sm_scale).to(DQ.dtype.element_ty), mask=mask_m[:, None])
 
 
-# Launch configurations: {"BLOCK_M", "BLOCK_N", "num_warps", "waves_per_eu", ...}. Overridable with
+# Launch configurations: {"BLOCK_M", "BLOCK_N", "num_warps", "waves_per_eu", "XCD", ...}. "XCD" picks the
+# grid layout (see _head_perm): "kv" / "q" head-major, None block-major. Overridable with
 # FASTATTN_FWD / FASTATTN_BWD / FASTATTN_BWD_DQ (JSON) for tuning.
-# Tuned on MI355X (gfx950) at 44K tokens, 40 query / 8 key-value heads of dim 64, bf16
-# (block sizes x num_warps x waves_per_eu sweeps): forward 13.3 ms, dK/dV 25.8 ms, dQ 14.8 ms.
-DEFAULT_FWD = {"BLOCK_M": 256, "BLOCK_N": 128, "num_warps": 4, "waves_per_eu": 1}
-DEFAULT_BWD = {"BLOCK_M": 32, "BLOCK_N": 256, "num_warps": 4, "waves_per_eu": 0, "LOAD_T": True}
-DEFAULT_BWD_DQ = {"BLOCK_M": 128, "BLOCK_N": 64, "num_warps": 4, "waves_per_eu": 0, "LOAD_T": True}
+# Tuned on MI355X (gfx950) with 40 query / 8 key-value heads of dim 64, bf16 (block sizes x num_warps x
+# waves_per_eu x MFMA shape sweeps at 44K tokens; the same settings were the best or within 3% of it at
+# 8K, 16K and 131K). Forward + backward: 46 ms at 44K tokens, 406 ms at 131K.
+DEFAULT_FWD = {"BLOCK_M": 256, "BLOCK_N": 64, "num_warps": 4, "waves_per_eu": 0, "matrix_instr_nonkdim": 16, "XCD": "kv"}
+DEFAULT_BWD = {"BLOCK_M": 32, "BLOCK_N": 256, "num_warps": 4, "waves_per_eu": 0, "matrix_instr_nonkdim": 16,
+               "LOAD_T": True, "XCD": "kv"}
+DEFAULT_BWD_DQ = {"BLOCK_M": 256, "BLOCK_N": 64, "num_warps": 4, "waves_per_eu": 0, "matrix_instr_nonkdim": 16,
+                  "LOAD_T": True, "XCD": "kv"}
 DEFAULT_MODE = "split"  # split: dK/dV kernel + dQ kernel; fused: one kernel with atomic dQ (slower)
 # Set to a callable(kind, seconds) to time forward ("fwd") and backward ("bwd") with device syncs.
 PROFILE_HOOK = None
@@ -235,6 +254,39 @@ def _cfg(env: str, default: dict) -> dict:
     if os.environ.get(env):
         cfg.update(json.loads(os.environ[env]))
     return cfg
+
+
+NUM_XCD = 8  # MI300X / MI325X / MI355X: 8 compute dies, each with its own L2; work groups go to them round-robin
+_perm_cache = {}
+
+
+def _head_perm(Hq: int, Hk: int, device, mode: str):
+    """Order of query heads along grid dim 0 for the head-major layout.
+
+    Work group i runs on die i % NUM_XCD. With the heads on the fast grid axis and Hq a multiple of
+    NUM_XCD, every program of one head lands on one die. "kv" also puts the query heads that share a
+    KV head on the same die where the head counts allow it (they read the same K/V); "q" keeps the
+    natural order. Returns None when the layout does not apply (the kernels then use the block-major grid).
+    """
+    if mode in (None, False, 0, "0", "off") or Hq % NUM_XCD:
+        return None
+    key = (Hq, Hk, str(device), mode)
+    if key not in _perm_cache:
+        heads = list(range(Hq))
+        if mode == "kv":
+            group = Hq // Hk
+            buckets = [[h for h in heads if (h // group) % NUM_XCD == x] for x in range(NUM_XCD)]
+            if len({len(b) for b in buckets}) == 1:
+                heads = [buckets[i % NUM_XCD][i // NUM_XCD] for i in range(Hq)]
+        _perm_cache[key] = torch.tensor(heads, device=device, dtype=torch.int32)
+    return _perm_cache[key]
+
+
+def _launch(kernel, n_blocks: int, Hq: int, perm, args, kwargs):
+    if perm is None:
+        kernel[(n_blocks, Hq)](*args, **kwargs)
+    else:
+        kernel[(Hq, n_blocks)](*args, PERM=perm, HEAD_MAJOR=True, **kwargs)
 
 
 def _strides(x: torch.Tensor) -> Tuple[int, int]:
@@ -258,10 +310,10 @@ def attn_forward(q, k, v, sm_scale: float, cfg: Optional[dict] = None, out=None,
     ks, kh = _strides(k)
     _strides(v)
     bm, bn = cfg.pop("BLOCK_M"), cfg.pop("BLOCK_N")
-    _fwd_kernel[(triton.cdiv(S, bm), Hq)](
-        q, k, v, out, lse, S, sm_scale * LOG2E, qs, qh, ks, kh, Hq,
-        GROUP=Hq // Hk, D=D, BLOCK_M=bm, BLOCK_N=bn, **cfg,
-    )
+    perm = _head_perm(Hq, Hk, q.device, cfg.pop("XCD", None))
+    _launch(_fwd_kernel, triton.cdiv(S, bm), Hq, perm,
+            (q, k, v, out, lse, S, sm_scale * LOG2E, qs, qh, ks, kh, Hq),
+            dict(GROUP=Hq // Hk, D=D, BLOCK_M=bm, BLOCK_N=bn, **cfg))
     return out, lse
 
 
@@ -282,10 +334,10 @@ def attn_backward(do, q, k, v, out, lse, sm_scale: float, mode: Optional[str] = 
     fused = mode == "fused"
     dq = torch.empty_like(q) if dq is None else dq
     dq_acc = torch.zeros(S, Hq, D, device=q.device, dtype=torch.float32) if fused else dq
-    _bwd_kernel[(triton.cdiv(S, bn), Hq)](
-        q, k, v, do, dq_acc, dk_h, dv_h, lse, delta, S, sm_scale * LOG2E, sm_scale, qs, qh, ks, kh, Hq,
-        GROUP=Hq // Hk, D=D, BLOCK_M=bm, BLOCK_N=bn, ATOMIC_DQ=fused, **cfg,
-    )
+    perm = _head_perm(Hq, Hk, q.device, cfg.pop("XCD", None))
+    _launch(_bwd_kernel, triton.cdiv(S, bn), Hq, perm,
+            (q, k, v, do, dq_acc, dk_h, dv_h, lse, delta, S, sm_scale * LOG2E, sm_scale, qs, qh, ks, kh, Hq),
+            dict(GROUP=Hq // Hk, D=D, BLOCK_M=bm, BLOCK_N=bn, ATOMIC_DQ=fused, **cfg))
     dk_sum = dk_h.view(S, Hk, Hq // Hk, D).sum(2)
     dv_sum = dv_h.view(S, Hk, Hq // Hk, D).sum(2)
     del dk_h, dv_h
@@ -300,10 +352,10 @@ def attn_backward(do, q, k, v, out, lse, sm_scale: float, mode: Optional[str] = 
         cfg_dq = dict(cfg_dq or _cfg("FASTATTN_BWD_DQ", DEFAULT_BWD_DQ))
         bm, bn = cfg_dq.pop("BLOCK_M"), cfg_dq.pop("BLOCK_N")
         _strides(dq)
-        _bwd_dq_kernel[(triton.cdiv(S, bm), Hq)](
-            q, k, v, do, dq, lse, delta, S, sm_scale * LOG2E, sm_scale, qs, qh, ks, kh, Hq,
-            GROUP=Hq // Hk, D=D, BLOCK_M=bm, BLOCK_N=bn, **cfg_dq,
-        )
+        perm = _head_perm(Hq, Hk, q.device, cfg_dq.pop("XCD", None))
+        _launch(_bwd_dq_kernel, triton.cdiv(S, bm), Hq, perm,
+                (q, k, v, do, dq, lse, delta, S, sm_scale * LOG2E, sm_scale, qs, qh, ks, kh, Hq),
+                dict(GROUP=Hq // Hk, D=D, BLOCK_M=bm, BLOCK_N=bn, **cfg_dq))
     return dq, dk, dv
 
 
