@@ -58,6 +58,8 @@ litellm.suppress_debug_info = True
 
 # Attempts per trial. A Harbor failure is often environmental (a sandbox that didn't come up).
 MAX_NUM_RETRIES_PER_TRIAL = 2
+#: SKYCAP_TRIAL_TIMEOUT_SEC: cancel an attempt that runs longer (a wedged sandbox), so it can't hold up a batch forever.
+TRIAL_TIMEOUT_SEC = float(os.environ.get("SKYCAP_TRIAL_TIMEOUT_SEC") or 0) or None
 
 #: How a failed trial's exception shows it ran out of context. Harbor raises its own two types for agents it
 #: classifies; an installed agent that exits on skycap's 400 (code ``context_length_exceeded``, which LiteLLM
@@ -105,6 +107,7 @@ class HarborSkycapGenerator(GeneratorInterface):
         records: Optional[RecordLog] = None,
         include_images: bool = False,
         check_first_batch: bool = True,
+        train_on_timeouts: bool = False,
     ) -> None:
         """
         Args:
@@ -118,6 +121,8 @@ class HarborSkycapGenerator(GeneratorInterface):
             include_images: the model takes images; each row carries its path's ``pixel_values`` and ``image_grid_thw``.
             check_first_batch: raise when not one trajectory of the first ``generate`` call has anything to train
                 (``skycap.check_first_batch``).
+            train_on_timeouts: a timed-out trial trains with reward 0 (``skycap.train_on_timeouts``) instead of
+                masking its instance.
         """
         # Imported here too, so a bad import path fails at startup rather than at the first finish.
         load_rule(train_paths)
@@ -157,6 +162,7 @@ class HarborSkycapGenerator(GeneratorInterface):
         kwargs.pop("collect_rollout_details", None)
         self.include_images = include_images
         self._check_first_batch = check_first_batch
+        self.train_on_timeouts = train_on_timeouts
         self._first_batch_done = False
         self._rate_limiter = create_rate_limiter(getattr(generator_cfg, "rate_limit", None))
 
@@ -221,6 +227,7 @@ class HarborSkycapGenerator(GeneratorInterface):
             sample_support=getattr(self.generator_cfg.inference_engine, "enable_return_sample_support_set", False),
             routed_experts=self._routed_experts,
             include_images=self.include_images,
+            train_on_timeouts=self.train_on_timeouts,
         )
         output["rollout_metrics"].update(trial_metrics(attempts))
         return output
@@ -290,12 +297,13 @@ class HarborSkycapGenerator(GeneratorInterface):
             # than skycap.ttl would otherwise be abandoned as idle before its agent's first call.
             async with self._rate_limiter, self.pool.trajectory(meta, paths=self.train_paths) as trajectory:
                 config = self._trial_config(prompt, self._agent_url(trajectory), cache_salt, trajectory.api_key)
-                results = await (await Trial.create(TrialConfig.model_validate(config))).run()
+                trial = await Trial.create(TrialConfig.model_validate(config))
+                results = await asyncio.wait_for(trial.run(), TRIAL_TIMEOUT_SEC)
 
                 attempts.record(results)
                 exception = results.exception_info.exception_type if results.exception_info else None
                 if exception == "AgentTimeoutError":
-                    # Masked, not retried, as the sibling does.
+                    # Not retried, as the sibling does; masked (its whole instance) unless train_on_timeouts.
                     reward, stop_reason = 0.0, "agent_timeout"
                 elif await asyncio.to_thread(_ran_out_of_context, results):
                     # Trains with reward 0, as the sibling does.
