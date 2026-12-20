@@ -88,6 +88,9 @@ export SKYCAP_TRIAL_TIMEOUT_SEC="${SKYCAP_TRIAL_TIMEOUT_SEC:-$((AGENT_TIMEOUT + 
 export SKYCAP_OUTAGE_GUARD="${SKYCAP_OUTAGE_GUARD:-1}"
 export SKYCAP_VERIFIER_RETRIES="${SKYCAP_VERIFIER_RETRIES:-3}"
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
+# Terminal logs stay in the sandbox (agent.kwargs.record_terminal_session, agent.exclude_logs below): Harbor gzips the
+# agent logs on the driver's event loop before the verifier, and one 680 MB pair stalled every trial for 2 minutes.
+# trajectory.json keeps the commands and their output.
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 export NVTE_FUSED_ATTN=0
 export SKYRL_WORKER_NCCL_TIMEOUT_IN_S="${SKYRL_WORKER_NCCL_TIMEOUT_IN_S:-3600}"
@@ -130,6 +133,7 @@ $SKYRL_PYTHON -m examples.train_integrations.harbor_skycap.entrypoints.main_harb
   trainer.policy.megatron_config.transformer_config_kwargs.recompute_num_layers=1 \
   trainer.policy.megatron_config.empty_cuda_cache=true \
   trainer.fused_lm_head_logprob=true \
+  trainer.balance_dp_tokens=true \
   trainer.use_sample_packing=true \
   trainer.max_tokens_per_microbatch="$MAX_MODEL_LEN" \
   trainer.micro_forward_batch_size_per_gpu=1 \
@@ -199,6 +203,8 @@ $SKYRL_PYTHON -m examples.train_integrations.harbor_skycap.entrypoints.main_harb
   harbor_trial_config.agent.override_timeout_sec="$AGENT_TIMEOUT" \
   harbor_trial_config.agent.kwargs.max_turns="$MAX_TURNS" \
   harbor_trial_config.agent.kwargs.enable_summarize=false \
+  harbor_trial_config.agent.kwargs.record_terminal_session=false \
+  "harbor_trial_config.agent.exclude_logs=[terminus_2.pane]" \
   harbor_trial_config.agent.kwargs.model_info.max_input_tokens="$MAX_MODEL_LEN" \
   harbor_trial_config.agent.kwargs.model_info.max_output_tokens="$MAX_TOKENS_PER_TURN" \
   harbor_trial_config.agent.kwargs.llm_kwargs.timeout=3600 \
