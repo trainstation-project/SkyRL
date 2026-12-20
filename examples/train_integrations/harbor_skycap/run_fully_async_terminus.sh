@@ -74,6 +74,8 @@ cd "$REPO"
 : "${EVAL_SAMPLES:=5}"
 : "${MAX_TURNS:=250}"
 : "${AGENT_TIMEOUT:=3600}"
+# Daytona stops (and deletes) a sandbox idle for this long, so a trainer that dies leaves none running.
+: "${SANDBOX_AUTO_STOP_MINS:=30}"
 
 RESUME_ARGS=(trainer.resume_mode=latest)
 if [[ -n "${RESUME_PATH:-}" ]]; then
@@ -82,6 +84,9 @@ fi
 
 # Backstop per trial attempt: the agent's timeout + the sandbox build + the verifier.
 export SKYCAP_TRIAL_TIMEOUT_SEC="${SKYCAP_TRIAL_TIMEOUT_SEC:-$((AGENT_TIMEOUT + 3000))}"
+# Pause trial starts while the sandbox provider is failing (outage_guard.py), and re-run a verifier whose tests never ran.
+export SKYCAP_OUTAGE_GUARD="${SKYCAP_OUTAGE_GUARD:-1}"
+export SKYCAP_VERIFIER_RETRIES="${SKYCAP_VERIFIER_RETRIES:-3}"
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 export NVTE_FUSED_ATTN=0
@@ -200,7 +205,8 @@ $SKYRL_PYTHON -m examples.train_integrations.harbor_skycap.entrypoints.main_harb
   harbor_trial_config.environment.type=daytona \
   harbor_trial_config.environment.kwargs.labels.owner="$LABELS_OWNER" \
   harbor_trial_config.environment.kwargs.labels.run="$RUN_NAME" \
-  harbor_trial_config.environment.kwargs.auto_stop_interval_mins=0 \
+  harbor_trial_config.environment.kwargs.auto_stop_interval_mins="$SANDBOX_AUTO_STOP_MINS" \
+  harbor_trial_config.environment.kwargs.auto_delete_interval_mins=0 \
   harbor_trial_config.environment.override_cpus=null \
   harbor_trial_config.environment.override_memory_mb=null \
   harbor_trial_config.environment.override_storage_mb=null \
