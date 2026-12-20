@@ -56,6 +56,10 @@ cd "$REPO"
 : "${GPU_MEMORY_UTILIZATION:=0.85}"
 : "${MAX_MODEL_LEN:=131072}"
 : "${MAX_TOKENS_PER_TURN:=16384}"
+# Trainer micro-batch token cap, and the token x layer budget that may skip activation recompute
+# (0 recomputes every layer). A smaller cap lets short trajectories skip recompute entirely.
+: "${MAX_TOKENS_PER_MICROBATCH:=$MAX_MODEL_LEN}"
+: "${RECOMPUTE_FREE_TOKEN_LAYERS:=0}"
 
 : "${TRAIN_BATCH_SIZE:=32}"
 : "${GROUP_SIZE:=16}"
@@ -135,7 +139,8 @@ $SKYRL_PYTHON -m examples.train_integrations.harbor_skycap.entrypoints.main_harb
   trainer.fused_lm_head_logprob=true \
   trainer.balance_dp_tokens=true \
   trainer.use_sample_packing=true \
-  trainer.max_tokens_per_microbatch="$MAX_MODEL_LEN" \
+  trainer.max_tokens_per_microbatch="$MAX_TOKENS_PER_MICROBATCH" \
+  trainer.recompute_free_token_layers="$RECOMPUTE_FREE_TOKEN_LAYERS" \
   trainer.micro_forward_batch_size_per_gpu=1 \
   trainer.micro_train_batch_size_per_gpu=1 \
   trainer.train_batch_size="$TRAIN_BATCH_SIZE" \

@@ -2008,6 +2008,16 @@ class TrainerConfig(BaseConfig):
     computation so the full ``[B, S, vocab//TP]`` logits tensor is never
     materialized. Metric-only entropy and ``use_entropy_loss`` share the same
     projection. Uses ``logprobs_chunk_size`` to bound peak memory."""
+    recompute_free_token_layers: int = 0
+    """Megatron only, with full activation recompute (``gradient_checkpointing``).
+    Recompute re-runs each layer's forward during backward to save memory; this
+    budget spends spare GPU memory to skip that. Per micro-batch, the last
+    ``budget // micro_batch_tokens`` layers keep their activations and only the
+    remaining first layers are recomputed, so short micro-batches recompute
+    nothing and long ones stay within memory. ``0`` recomputes every layer.
+    Size it as (spare memory) / (activation memory of one layer for one token);
+    pair it with a smaller ``max_tokens_per_microbatch`` so short sequences are
+    not packed into micro-batches too large to benefit."""
     fused_lm_head_logprob_backend: str = "torch"
     """Fused LM-head backend: ``"torch"``, ``"triton"``, or
     ``"triton_block_sparse"``. The block-sparse backend preserves token order
@@ -2068,6 +2078,10 @@ class TrainerConfig(BaseConfig):
                 "fused_lm_head_logprob=True reads output_layer.weight directly and would skip the LoRA "
                 "adapter on output_layer; remove output_layer from trainer.policy.model.lora.target_modules "
                 "or disable fused_lm_head_logprob."
+            )
+        if isinstance(self.recompute_free_token_layers, bool) or self.recompute_free_token_layers < 0:
+            raise ValueError(
+                f"recompute_free_token_layers must be a non-negative int, got {self.recompute_free_token_layers!r}."
             )
         if self.fused_lm_head_logprob_backend not in FUSED_LM_HEAD_BACKENDS:
             raise ValueError(
