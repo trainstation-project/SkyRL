@@ -26,6 +26,19 @@
 # To evaluate a checkpoint, resume from it with eval before training and stop the run once
 # $RUN_DIR/exports/dumped_evals has the step's results:
 #   RESUME_PATH=<run>/ckpts/global_step_N EVAL_BEFORE_TRAIN=true EVAL_SAMPLES=5 MAX_MODEL_LEN=262144 MAX_CONCURRENCY=110
+# To serve a checkpoint with vLLM instead (for an outside eval harness), export it to a Hugging Face folder with
+# export_megatron_checkpoint.py.
+#
+# Qwen3.5-4B on TMax v1.1 (task set from prepare_tmax_tasks.py), one node of 8 MI355X, 2 trainer GPUs and 6 engines:
+#   MODEL=<Qwen3.5-4B snapshot> TOKENIZER=Qwen/Qwen3.5-4B SERVED_MODEL_NAME=qwen3.5-4b TASKS_DIR=<tmax tasks> \
+#   SKYRL_PYTHON=python EXECUTOR_BACKEND=ray POLICY_GPUS_PER_NODE=2 MEGATRON_TP=1 NUM_ENGINES=6 TP_SIZE=1 \
+#   GPU_MEMORY_UTILIZATION=0.90 MAX_CONCURRENCY=400 MAX_TURNS=40 SKYCAP_VERIFIER_RETRIES=0 MAX_CKPTS=5 \
+#   MAX_TOKENS_PER_MICROBATCH=32768 RECOMPUTE_FREE_TOKEN_LAYERS=900000 \
+#     bash examples/train_integrations/harbor_skycap/run_fully_async_terminus.sh \
+#     generator.inference_engine.engine_init_kwargs.attention_backend=ROCM_AITER_UNIFIED_ATTN \
+#     trainer.fused_lm_head_logprob_backend=triton
+# Keep MAX_CONCURRENCY low enough that each engine's KV cache stays under about 60%: past 65-70% the prefix-cache
+# hit rate collapses, and trajectories get longer as training goes on (768 was fine at step 40 and thrashed by 60).
 #
 # Arguments after the script name are SkyRL overrides and win over the script's own.
 set -euo pipefail
