@@ -98,6 +98,17 @@ class SkycapConfig:
     SkyRL's vLLM does (it runs no reasoning parser). Terminus-2 replays ``content``, and LiteLLM's
     ``hosted_vllm/`` provider strips ``reasoning_content`` from what it sends back; with parsed
     replies every replayed turn would lose its reasoning, edit history and fork the graph."""
+    tokenizer: Optional[str] = None
+    """The tokenizer skycap renders with (default ``trainer.policy.model.path``). ``renderers`` picks a model's
+    renderer by its Hugging Face id (exact match), so weights served from a local directory render with the generic
+    renderer unless this names the model's id (e.g. ``Qwen/Qwen3.5-9B``)."""
+    max_tokens_per_turn: Optional[int] = None
+    """Cap on one model reply's tokens, for every trajectory (skycap's ``max_tokens`` sampling override). None: a
+    reply may use all the context that is left, so a model stuck repeating itself fills it. A reply that hits the cap
+    finishes with ``length``; Terminus-2 then tells the model its output was too long and asks again."""
+    train_on_timeouts: bool = False
+    """Train a trial that hit Harbor's agent timeout with reward 0, like a context-length one. False (the sibling's
+    rule): mask every rollout of its prompt, which with long tasks masks most groups."""
     train_paths: str = "all"
     """Which captured paths train (skycap's path rule). ``all``: every root-to-leaf path of a rollout's graph,
     each sampled message trained once, so a reply the harness discarded and asked again for trains with the
@@ -140,7 +151,7 @@ def start_skycap(cfg: Any, engine_url: str) -> SkycapServers:
     load_rule(train_paths)
     settings = {
         "upstream_url": engine_url,
-        "tokenizer": cfg.trainer.policy.model.path,
+        "tokenizer": cfg.skycap.tokenizer or cfg.trainer.policy.model.path,
         "renderer_pool_size": cfg.skycap.renderer_pool_size,
         "model": ie.served_model_name,
         "max_model_len": engine_init.get("max_model_len") or cfg.trainer.algorithm.max_seq_len,
@@ -151,6 +162,7 @@ def start_skycap(cfg: Any, engine_url: str) -> SkycapServers:
             "top_p": sampling.top_p,
             "top_k": sampling.top_k,
             "min_p": sampling.min_p,
+            **({"max_tokens": int(cfg.skycap.max_tokens_per_turn)} if cfg.skycap.max_tokens_per_turn else {}),
         },
         "sampling_mask": ie.enable_return_sample_support_set,
         "use_raw_content": cfg.skycap.use_raw_content,
@@ -214,6 +226,7 @@ class HarborSkycapExp(HarborExp):
             records=self.records,
             include_images=cfg.skycap.include_images,
             check_first_batch=cfg.skycap.check_first_batch,
+            train_on_timeouts=cfg.skycap.train_on_timeouts,
         )
         return self.generator
 

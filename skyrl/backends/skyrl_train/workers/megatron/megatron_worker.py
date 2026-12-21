@@ -104,6 +104,9 @@ from skyrl.backends.skyrl_train.patches.megatron.patch_vision_attention_backend 
 from skyrl.backends.skyrl_train.patches.te.patch_fa2_head_dim import (
     patch_fa2_head_dim_allowlist,
 )
+from skyrl.backends.skyrl_train.patches.te.rocm_sdpa import (
+    use_sdpa_for_flash_attn_on_rocm,
+)
 from skyrl.backends.skyrl_train.training_batch import (
     PACKED_BATCH_FIELD_TYPES,
     TensorList,
@@ -819,6 +822,7 @@ class MegatronWorker:
         # is open and unmerged, and the gate it removes is present in every release
         # through 2.19.0 (renamed from head_dim_qk to fa2_padded_head_dim in 2.17.0).
         patch_fa2_head_dim_allowlist()
+        use_sdpa_for_flash_attn_on_rocm()
 
         # Isolate the DSA index-share holder per checkpointed forward (GLM 5 and
         # other DSA models under activation recompute on the non-packed path).

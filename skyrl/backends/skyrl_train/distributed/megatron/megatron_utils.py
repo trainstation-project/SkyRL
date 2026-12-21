@@ -948,6 +948,25 @@ def get_model_config(model):
     return get_attr_wrapped_model(model, "config", allow_none=False)
 
 
+def set_recompute_layers_for_tokens(model_config, num_tokens: int, free_token_layers: int) -> int:
+    """Recompute only as many layers as this micro-batch needs to fit in memory.
+
+    Megatron reads ``recompute_method`` / ``recompute_num_layers`` on every forward, so they can
+    change per micro-batch. With the ``block`` method the first N layers are recomputed during
+    backward and the rest keep their activations; N shrinks to 0 for micro-batches whose tokens
+    times layer count fits in ``free_token_layers``. No-op unless full recompute is enabled.
+
+    Returns the number of layers that will be recomputed.
+    """
+    num_layers = model_config.num_layers
+    if model_config.recompute_granularity != "full" or free_token_layers <= 0:
+        return num_layers
+    kept = min(num_layers, free_token_layers // max(1, num_tokens))
+    model_config.recompute_method = "block"
+    model_config.recompute_num_layers = num_layers - kept
+    return num_layers - kept
+
+
 def broadcast_object_across_pp_ranks(obj, allow_missing: bool = False):
     """Broadcast an object across pipeline parallel ranks.
 

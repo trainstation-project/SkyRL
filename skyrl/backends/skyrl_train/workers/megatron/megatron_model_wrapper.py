@@ -26,6 +26,7 @@ from skyrl.backends.skyrl_train.distributed.megatron.megatron_utils import (
     preprocess_packed_seqs,
     recover_left_padding,
     remove_left_padding,
+    set_recompute_layers_for_tokens,
     to_te_attention_mask,
 )
 from skyrl.backends.skyrl_train.distributed.megatron.model_utils import (
@@ -218,6 +219,7 @@ class MegatronModelWrapper:
         # [B, S, vocab//TP] logits + its fp32 grad). See model_utils.
         self._fused_lm_head = self.cfg.fused_lm_head_logprob
         self._fused_lm_head_backend = self.cfg.fused_lm_head_logprob_backend
+        self._recompute_free_token_layers = self.cfg.recompute_free_token_layers
         self._fused_lm_head_block_sparse = self._fused_lm_head_backend == FusedLmHeadBackend.TRITON_BLOCK_SPARSE
         if self._fused_lm_head_block_sparse and self.cfg.algorithm.enable_sample_support_replay:
             raise ValueError("The triton_block_sparse fused LM-head backend does not support sample-support replay")
@@ -1221,6 +1223,7 @@ class MegatronModelWrapper:
             sequences = batch["sequences"]
             attention_mask = batch["attention_mask"].to(bool)
             position_ids = batch["position_ids"]
+            set_recompute_layers_for_tokens(model_config, int(attention_mask.sum()), self._recompute_free_token_layers)
             # When present, sub_seq_lengths enumerates every sub-sequence
             # inside every row of the micro-batch (controller-side mini-batch
             # packing). preprocess_packed_seqs uses it to emit cu_seqlens

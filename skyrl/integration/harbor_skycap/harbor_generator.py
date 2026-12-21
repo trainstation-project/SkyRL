@@ -43,6 +43,7 @@ from skycap import CapturePool, PathRuleError
 from skycap.paths import load_rule
 from skyrl.backends.skyrl_train.inference_servers.base import ConversationType
 from skyrl.integration.harbor.trial_metrics import TrialAttempts, trial_metrics
+from skyrl.integration.harbor_skycap import outage_guard
 from skyrl.integration.harbor_skycap.compose import TrialOutcome, compose, split
 from skyrl.integration.harbor_skycap.record_index import RecordLog
 from skyrl.train.generators.base import (
@@ -58,6 +59,52 @@ litellm.suppress_debug_info = True
 
 # Attempts per trial. A Harbor failure is often environmental (a sandbox that didn't come up).
 MAX_NUM_RETRIES_PER_TRIAL = 2
+#: SKYCAP_TRIAL_TIMEOUT_SEC: cancel an attempt that runs longer (a wedged sandbox), so it can't hold up a batch forever.
+TRIAL_TIMEOUT_SEC = float(os.environ.get("SKYCAP_TRIAL_TIMEOUT_SEC") or 0) or None
+#: With SKYCAP_OUTAGE_GUARD=1 (outage_guard.py): the longest one trial waits out a provider outage in total, the pause
+#: before it asks the gate again after an attempt the provider failed, and the provider failures of one trial that are
+#: not counted as attempts while no outage is declared.
+OUTAGE_MAX_WAIT_SEC = float(os.environ.get("SKYCAP_OUTAGE_MAX_WAIT_SEC", str(6 * 3600)))
+OUTAGE_RETRY_SEC = 10.0
+OUTAGE_FREE_RETRIES = 3
+#: SKYCAP_VERIFIER_RETRIES: re-run a verifier whose tests never ran (reward 0 and no pytest ctrf.json), e.g. when its
+#: test.sh failed to download uv. Without this such a trial trains as a false 0. After the last retry it raises, so the
+#: trial is an error (retried, then masked). 0 disables (default): verifiers that never write ctrf.json would otherwise
+#: be re-run on every 0.
+VERIFIER_RETRIES = int(os.environ.get("SKYCAP_VERIFIER_RETRIES") or 0)
+VERIFIER_RETRY_BACKOFF_SEC = float(os.environ.get("SKYCAP_VERIFIER_RETRY_BACKOFF_SEC", "30"))
+
+
+class VerifierTestsDidNotRunError(RuntimeError):
+    """The verifier wrote a reward but its tests never ran (no ctrf.json), after every retry."""
+
+
+def _tests_did_not_run(trial: Trial, result: Any) -> bool:
+    rewards = getattr(result, "rewards", None) or {}
+    return not any(rewards.values()) and not (Path(trial.paths.verifier_dir) / "ctrf.json").exists()
+
+
+_original_run_shared_verifier = Trial._run_shared_verifier
+
+
+async def _run_shared_verifier_retrying(self: Trial, **kwargs: Any) -> Any:
+    tail = ""
+    for attempt in range(VERIFIER_RETRIES + 1):
+        result = await _original_run_shared_verifier(self, **kwargs)
+        if VERIFIER_RETRIES == 0 or not _tests_did_not_run(self, result):
+            return result
+        stdout = Path(self.paths.verifier_dir) / "test-stdout.txt"
+        tail = stdout.read_text(errors="ignore")[-300:] if stdout.exists() else ""
+        logger.warning(
+            f"{self.config.trial_name}: verifier tests did not run (attempt {attempt + 1}/{VERIFIER_RETRIES + 1}): "
+            f"{tail!r}"
+        )
+        if attempt < VERIFIER_RETRIES:
+            await asyncio.sleep(VERIFIER_RETRY_BACKOFF_SEC * (attempt + 1))
+    raise VerifierTestsDidNotRunError(f"verifier tests did not run after {VERIFIER_RETRIES + 1} attempts: {tail!r}")
+
+
+Trial._run_shared_verifier = _run_shared_verifier_retrying
 
 #: How a failed trial's exception shows it ran out of context. Harbor raises its own two types for agents it
 #: classifies; an installed agent that exits on skycap's 400 (code ``context_length_exceeded``, which LiteLLM
@@ -105,6 +152,7 @@ class HarborSkycapGenerator(GeneratorInterface):
         records: Optional[RecordLog] = None,
         include_images: bool = False,
         check_first_batch: bool = True,
+        train_on_timeouts: bool = False,
     ) -> None:
         """
         Args:
@@ -118,6 +166,8 @@ class HarborSkycapGenerator(GeneratorInterface):
             include_images: the model takes images; each row carries its path's ``pixel_values`` and ``image_grid_thw``.
             check_first_batch: raise when not one trajectory of the first ``generate`` call has anything to train
                 (``skycap.check_first_batch``).
+            train_on_timeouts: a timed-out trial trains with reward 0 (``skycap.train_on_timeouts``) instead of
+                masking its instance.
         """
         # Imported here too, so a bad import path fails at startup rather than at the first finish.
         load_rule(train_paths)
@@ -157,7 +207,9 @@ class HarborSkycapGenerator(GeneratorInterface):
         kwargs.pop("collect_rollout_details", None)
         self.include_images = include_images
         self._check_first_batch = check_first_batch
+        self.train_on_timeouts = train_on_timeouts
         self._first_batch_done = False
+        self._outage_gate = outage_guard.OutageGate() if outage_guard.ENABLED else None
         self._rate_limiter = create_rate_limiter(getattr(generator_cfg, "rate_limit", None))
 
     async def close(self) -> None:
@@ -221,6 +273,7 @@ class HarborSkycapGenerator(GeneratorInterface):
             sample_support=getattr(self.generator_cfg.inference_engine, "enable_return_sample_support_set", False),
             routed_experts=self._routed_experts,
             include_images=self.include_images,
+            train_on_timeouts=self.train_on_timeouts,
         )
         output["rollout_metrics"].update(trial_metrics(attempts))
         return output
@@ -241,24 +294,50 @@ class HarborSkycapGenerator(GeneratorInterface):
         """
         started = time.monotonic()
         missing_routes = False
-        for attempt in range(MAX_NUM_RETRIES_PER_TRIAL):
+        gate = self._outage_gate
+        outage_deadline = started + OUTAGE_MAX_WAIT_SEC
+        free_retries = 0
+        task = getattr(trajectory_id, "instance_id", None)
+        attempt = 0
+        while attempt < MAX_NUM_RETRIES_PER_TRIAL:
             prefix = f"Trajectory {trajectory_id} attempt {attempt + 1}/{MAX_NUM_RETRIES_PER_TRIAL}"
+            # A closed gate (the provider is failing sandbox creation) holds the trial here; the canary goes on.
+            canary = await gate.enter() if gate is not None else False
+            info: Dict[str, Any] = {}
             attempts.start()
             try:
-                outcome = await self._attempt(prompt, trajectory_id, cache_salt, step, phase, attempt, attempts)
+                outcome = await self._attempt(prompt, trajectory_id, cache_salt, step, phase, attempt, attempts, info)
             except PathRuleError as error:
                 logger.error(f"{prefix}: path rule {self.train_paths!r} failed, not retrying: {error}")
                 attempts.fail(error)
+                if gate is not None:
+                    gate.report(False, canary, task)
                 break
             except Exception as error:  # noqa: BLE001 - retried, then masked
                 logger.warning(f"{prefix} failed: {type(error).__name__}: {error}")
                 attempts.fail(error)
+                if gate is not None:
+                    gate.report(False, canary, task)
+                attempt += 1
                 continue
+            if gate is not None:
+                outage = bool(info.get("outage"))
+                gate.report(outage, canary, task)
+                free = gate.closed or free_retries < OUTAGE_FREE_RETRIES
+                if outage and outcome.stop_reason == "error" and free and time.monotonic() < outage_deadline:
+                    # The provider failed before the sandbox existed: not one of the trial's attempts while an outage
+                    # is declared (a few times otherwise). It goes back to the gate (its trial time starts over).
+                    free_retries += 0 if gate.closed else 1
+                    logger.warning(f"{prefix}: the provider failed before the sandbox came up; attempt not counted")
+                    await asyncio.sleep(OUTAGE_RETRY_SEC)
+                    started = time.monotonic()
+                    continue
             outcome.e2e_time = time.monotonic() - started
             if outcome.stop_reason != "error":
                 return outcome
             missing_routes = missing_routes or outcome.missing_routes
             logger.warning(f"{prefix} produced nothing to train on")
+            attempt += 1
         return TrialOutcome(
             trajectory_id=trajectory_id,
             stop_reason="error",
@@ -275,8 +354,12 @@ class HarborSkycapGenerator(GeneratorInterface):
         phase: str,
         attempt: int,
         attempts: TrialAttempts,
+        info: Optional[Dict[str, Any]] = None,
     ) -> TrialOutcome:
-        """One attempt on its own trajectory, so a retry never shares a graph with the attempt it replaces."""
+        """One attempt on its own trajectory, so a retry never shares a graph with the attempt it replaces.
+
+        ``info``, when given, receives ``outage``: whether the provider failed the attempt before its sandbox existed.
+        """
         meta = {
             "task": str(prompt),
             "instance_id": str(trajectory_id.instance_id),
@@ -290,12 +373,15 @@ class HarborSkycapGenerator(GeneratorInterface):
             # than skycap.ttl would otherwise be abandoned as idle before its agent's first call.
             async with self._rate_limiter, self.pool.trajectory(meta, paths=self.train_paths) as trajectory:
                 config = self._trial_config(prompt, self._agent_url(trajectory), cache_salt, trajectory.api_key)
-                results = await (await Trial.create(TrialConfig.model_validate(config))).run()
+                trial = await Trial.create(TrialConfig.model_validate(config))
+                results = await asyncio.wait_for(trial.run(), TRIAL_TIMEOUT_SEC)
 
                 attempts.record(results)
+                if info is not None:
+                    info["outage"] = outage_guard.is_outage_result(results)
                 exception = results.exception_info.exception_type if results.exception_info else None
                 if exception == "AgentTimeoutError":
-                    # Masked, not retried, as the sibling does.
+                    # Not retried, as the sibling does; masked (its whole instance) unless train_on_timeouts.
                     reward, stop_reason = 0.0, "agent_timeout"
                 elif await asyncio.to_thread(_ran_out_of_context, results):
                     # Trains with reward 0, as the sibling does.
