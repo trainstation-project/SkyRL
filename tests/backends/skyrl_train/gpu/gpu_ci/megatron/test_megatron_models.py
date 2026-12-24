@@ -71,10 +71,16 @@ KIMI_K3_4LAYER = os.environ.get("SKYRL_KIMI_K3_4LAYER_PATH", "eatang/Kimi-K3-4la
 # path applies Beam's final logit softcap itself). Settings below are keyed on "beam" in the path.
 BEAM_TINY = os.environ.get("SKYRL_BEAM_TINY_PATH", "/tmp/skyrl-beam-tiny-random")
 BEAM_TINY_FUSED_LM_HEAD = f"{BEAM_TINY}_fused_lm_head"
+# A local gg-3.5b checkpoint in the Qwen3 Hugging Face layout; its rows are skipped when unset.
+GG_3P5B = os.environ.get("SKYRL_GG_3P5B_PATH", "")
 
 
 def _is_beam(model_name: str) -> bool:
     return "beam" in model_name.lower()
+
+
+def _is_gg_3p5b(model_name: str) -> bool:
+    return bool(GG_3P5B) and model_name == GG_3P5B
 
 
 NUM_PROMPTS = 10
@@ -351,7 +357,7 @@ def _engine_overrides_for_model(model_name: str, fp8_mode: str | None = None) ->
         # to the colocated Megatron shard.
         overrides["engine_init_kwargs"]["max_model_len"] = 4096
         overrides["gpu_memory_utilization"] = 0.5
-    if "granite" in model_name.lower():
+    if "granite" in model_name.lower() or _is_gg_3p5b(model_name):
         # 131k default context; the full 3B checkpoint and its optimizer state are colocated with
         # the engine.
         overrides["engine_init_kwargs"]["max_model_len"] = 4096
@@ -479,6 +485,40 @@ async def construct_training_input_from_generator_output(generator_output, token
         ),
         pytest.param(
             2, 1, 1, 1, None, 2, 2, "ibm-granite/granite-4.1-3b", 5e-2, 5e-2, None, None, id="granite-4.1-3b_tp2"
+        ),
+        # gg-3.5b (TorchTitan gpt_trainstation, flavor 4b_128k) converted to the Qwen3 layout: stock Qwen3Bridge.
+        # 32 layers, hidden 2560 with head_dim 128 (32 heads, 8 KV heads), QK norm, tied LM head.
+        pytest.param(
+            1,
+            1,
+            1,
+            1,
+            None,
+            1,
+            2,
+            GG_3P5B,
+            5e-2,
+            5e-2,
+            None,
+            None,
+            id="gg-3p5b_tp1",
+            marks=pytest.mark.skipif(not GG_3P5B, reason="SKYRL_GG_3P5B_PATH is not set"),
+        ),
+        pytest.param(
+            2,
+            1,
+            1,
+            1,
+            None,
+            2,
+            2,
+            GG_3P5B,
+            5e-2,
+            5e-2,
+            None,
+            None,
+            id="gg-3p5b_tp2",
+            marks=pytest.mark.skipif(not GG_3P5B, reason="SKYRL_GG_3P5B_PATH is not set"),
         ),
         pytest.param(
             2,
@@ -1005,6 +1045,7 @@ async def test_logprobs_matching_roundtrip(
         or "qwen3.8-flash-next" in model_name.lower()
         or "qwen3-moe-tiny-random" in model_name.lower()
         or "granite" in model_name.lower()
+        or _is_gg_3p5b(model_name)
         or _is_beam(model_name)
     )
     if _is_beam(model_name):
