@@ -564,6 +564,29 @@ def handle_filter_sampling(
     kept_uids = [uid for uid, std in uid2metric_std.items() if std > 0 or n_samples_per_prompt == 1]
     kept_uids_set = set(kept_uids)
 
+    try:  # logging only: what the dropped (zero-variance) prompts were, and a direct check of the kept set
+        uid2stops = defaultdict(list)
+        for uid, stop in zip(uids, generator_output.get("stop_reasons") or [None] * len(uids)):
+            uid2stops[uid].append(stop)
+        dropped = [uid for uid in uid2metric_std if uid not in kept_uids_set]
+        all_right = sum(min(uid2metric_vals[uid]) > 0 for uid in dropped)
+        all_capped = sum(all(s == "length" for s in uid2stops[uid]) for uid in dropped)
+        # raw env rewards are +1 (correct) / -1 (wrong; a capped response has no answer and is wrong)
+        mixed = {uid for uid, vals in uid2metric_vals.items() if max(vals) > 0 and min(vals) <= 0}
+        kept_samples = [s for uid in kept_uids for s in uid2stops[uid]]
+        kept_with_capped = sum(any(s == "length" for s in uid2stops[uid]) for uid in kept_uids)
+        logger.info(
+            f"Dynamic sampling filter stats: sample_batch={collected_state.get('sample_batch_count')} "
+            f"sampled_prompts={len(uid2metric_std)} kept={len(kept_uids)} dropped_all_wrong={len(dropped) - all_right} "
+            f"dropped_all_right={all_right} dropped_all_capped={all_capped} "
+            f"kept_equals_mixed_correct_and_wrong={mixed == kept_uids_set} "
+            f"capped_share_in_kept={sum(s == 'length' for s in kept_samples) / max(len(kept_samples), 1):.3f} "
+            f"kept_prompts_with_capped_sample={kept_with_capped} "
+            f"reward_values={sorted(set(float(r) for r in rewards))[:6]}"
+        )
+    except Exception as e:  # never let a log line stop training
+        logger.warning(f"Dynamic sampling filter stats failed: {e!r}")
+
     # Filter trajectories based on kept UIDs
     kept_traj_idxs = []
     for idx, traj_uid in enumerate(uids):
